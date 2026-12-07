@@ -13,7 +13,7 @@ I wanted to try the other extreme: No runtime on the device at all. The composit
 
 ## The application
 
-The [wohl](https://github.com/pulseengine/wohl) project of PulseEngine contains formally verified home monitoring engines, written in `no_std` Rust. I took three of them:
+The [wohl](https://github.com/pulseengine/wohl) project of PulseEngine contains home monitoring engines, written in `no_std` Rust. I took three of them:
 
 - **temp** watches a temperature zone for freezing, overheating and rapid changes.
 - **door** watches a door contact, it reports a door left open too long and a door opened at night.
@@ -43,7 +43,7 @@ world hub {
 }
 ```
 
-The components are built with `wit-bindgen` for `wasm32-unknown-unknown` and turned into components with `wasm-tools component new`. Nothing in them is specific to microcontrollers.
+The components are built with `wit-bindgen` for the `wasm32-wasip2` target, so rustc emits components directly. They are `no_std` and import nothing from WASI. Two flags keep the code lean for what follows: `-C relocation-model=static` (the target defaults to position-independent addresses) and `-C link-self-contained=no` (which drops WASI's start-up code). Nothing else in them is specific to microcontrollers.
 
 On the board the internal temperature sensor feeds `temp`, the blue user button plays the door, and the LCD shows the temperature graph, the alerts and a live performance comparison.
 
@@ -95,7 +95,7 @@ Average cycles per temperature reading at 168 MHz:
 
 | | native Rust | synth AoT | wasmi |
 |---|---|---|---|
-| four components, fused by meld | 14,699 | 43,882 (3.0x) | 178,024 (12.1x) |
+| four components, fused by meld | 14,699 | 44,716 (3.0x) | 178,040 (12.1x) |
 | the same, with temp placed after door and alert | 14,699 | 50,312 (3.4x) | 178,040 (12.1x) |
 | the same code as one core module | 14,650 | 42,976 (2.9x) | 175,307 (12.0x) |
 
@@ -105,11 +105,11 @@ And the cost in memory:
 |---|---|---|
 | whole firmware without wasmi (Embassy, LCD, defmt, native reference, AoT components) | 84.5 KB | |
 | of which the AoT components | 19.9 KB code + 13 KB data segments | 27.2 KB linear memory |
-| wasmi, in addition | about 600 KB | 96 KB heap |
+| wasmi, in addition | about 600 KB | 95 KB heap |
 
 The 600 KB for wasmi are for version 2.0.5 with the features `stable`, `validate` and `auto-dispatch`, built with `opt-level = "s"`. I didn't try to slim it down, so take this number with a grain of salt.
 
-The AoT code runs at about a third of native speed. synth's `--relocatable` path currently uses a straightforward instruction selector, which keeps many values on the stack. The bounds checks cost only about 2%. Splitting the code into components costs only 2% for the AoT build, as long as the temperature component comes first in the composition. If meld places it after the other components, the AoT code gets 15% slower, while wasmi doesn't care. In the disassembly of the slow variant many address constants of the temperature component no longer fit into an instruction. I haven't checked whether this explains the whole difference. The photo above was taken with the slow variant. Some of the details are already reported upstream ([synth#1828](https://github.com/pulseengine/synth/issues/1828): `memory.copy` and `memory.fill` are lowered to byte loops), so there is room for improvement without changing anything on the firmware side.
+The AoT code runs at about a third of native speed. synth's `--relocatable` path currently uses a straightforward instruction selector, which keeps many values on the stack. The bounds checks cost only about 2%. Splitting the code into components costs only 4% for the AoT build, as long as the temperature component comes first in the composition. If meld places it after the other components, the AoT code gets about 13% slower, while wasmi doesn't care. In the disassembly of the slow variant many address constants of the temperature component no longer fit into an instruction. I haven't checked whether this explains the whole difference. The photo above was taken with the slow variant. Some of the details are already reported upstream ([synth#1828](https://github.com/pulseengine/synth/issues/1828): `memory.copy` and `memory.fill` are lowered to byte loops), so there is room for improvement without changing anything on the firmware side.
 
 ## What is still open
 

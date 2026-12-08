@@ -6,7 +6,7 @@ github_name: "cpetig"
 excerpt_separator: <!--end_excerpt-->
 ---
 
-As far as I know, the only way to run WebAssembly components on a microcontroller today is Wasmtime. The components are translated to Pulley bytecode on the host and run by the Pulley interpreter on the device. That needs a few hundred KB of flash for the runtime (measured below), and an interpreter is slower than native code.
+As far as I know, the only widely known way to run WebAssembly components on a microcontroller today is Wasmtime. The components are translated to Pulley bytecode on the host and run by the Pulley interpreter on the device. That needs a few hundred KB of flash for the runtime (measured below), and an interpreter is slower than native code.
 
 I wanted to try the other extreme: No runtime on the device at all. The composition of components is fixed when the firmware is built, so the components can be combined and compiled to native code on the host, and the result is linked into the firmware like a C library. This post describes an experiment on an STM32F429 discovery board, with four components written in Rust, two tools from the [PulseEngine](https://github.com/pulseengine) project and [Embassy](https://embassy.dev) as the operating system. Everything is in [cpetig/wasm-embedded](https://github.com/cpetig/wasm-embedded).
 <!--end_excerpt-->

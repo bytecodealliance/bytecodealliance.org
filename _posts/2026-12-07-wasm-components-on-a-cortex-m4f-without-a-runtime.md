@@ -6,7 +6,7 @@ github_name: "cpetig"
 excerpt_separator: <!--end_excerpt-->
 ---
 
-As far as I know, the only way to run WebAssembly components on a microcontroller today is Wasmtime. The components are translated to Pulley bytecode on the host, and the Pulley interpreter on the device needs 160 to 300 KB of flash on a Cortex-M4F, depending on the enabled features. That is a lot for a small device, and an interpreter is slower than native code.
+As far as I know, the only way to run WebAssembly components on a microcontroller today is Wasmtime. The components are translated to Pulley bytecode on the host and run by the Pulley interpreter on the device. That needs a few hundred KB of flash for the runtime (measured below), and an interpreter is slower than native code.
 
 I wanted to try the other extreme: No runtime on the device at all. The composition of components is fixed when the firmware is built, so the components can be combined and compiled to native code on the host, and the result is linked into the firmware like a C library. This post describes an experiment on an STM32F429 discovery board, with four components written in Rust, two tools from the [PulseEngine](https://github.com/pulseengine) project and [Embassy](https://embassy.dev) as the operating system. Everything is in [cpetig/wasm-embedded](https://github.com/cpetig/wasm-embedded).
 <!--end_excerpt-->
@@ -51,7 +51,7 @@ On the board the internal temperature sensor feeds `temp`, the blue user button 
 
 ## From components to Thumb-2
 
-![The four components are composed by wac into one component. meld fuses it into one core module, synth compiles that to a Thumb-2 object, which is linked into the Embassy firmware. The composed component also runs in Wasmtime on the host, the core module also in wasmi on the board.](../images/wasm-components-cortex-m4f-pipeline.svg)
+![The four components are composed by wac into one component. meld fuses it into one core module, synth compiles that to a Thumb-2 object, which is linked into the Embassy firmware. The composed component also runs in Wasmtime, on the host and with Pulley on the board, the core module also in wasmi on the board.](../images/wasm-components-cortex-m4f-pipeline.svg)
 
 [`wac`](https://github.com/bytecodealliance/wac) composes the four components into one. This composed component is an ordinary component, it also runs in Wasmtime. Then two PulseEngine tools take over:
 
@@ -66,11 +66,35 @@ synth compile monitors.wasm --target cortex-m4f --relocatable --all-exports \
     --embedder-data-init --embedder-global-init --safety-bounds software -o monitors.o
 ```
 
-With scalar interfaces meld can wire all eight calls between the components directly, without copying anything. `--share-stack` places the four components next to each other in one memory, sized by what they actually use instead of one 64 KiB page each, and gives them a single shadow stack (sound here, because the components call each other strictly one at a time). `--memory-page-size 1` declares this memory with the [custom page sizes](https://github.com/WebAssembly/custom-page-sizes) proposal, so it is exactly 27,232 bytes instead of a whole 64 KiB page. synth then emits a bounds check against the memory size for every load and store. The result is 19.9 KB of Thumb-2 code, with one global symbol per exported function, e.g. `wasm-embedded:monitors/monitors@0.1.0#temp`.
+With scalar interfaces meld can wire all eight calls between the components directly, without copying anything. `--share-stack` places the four components next to each other in one memory, sized by what they actually use instead of one 64 KiB page each, and gives them a single shadow stack (sound here, because the components call each other strictly one at a time). `--memory-page-size 1` declares this memory with the [custom page sizes](https://github.com/WebAssembly/custom-page-sizes) proposal, so it is exactly 27,232 bytes instead of a whole 64 KiB page. synth then emits a bounds check against the memory size for every load and store. The result is 19.4 KB of Thumb-2 code, with one global symbol per exported function, e.g. `wasm-embedded:monitors/monitors@0.1.0#temp`.
+
+### How one memory replaces four
+
+Merging memories is the part of meld that changes the most, so here is what it does. A component's code computes addresses as if its memory started at 0. meld can only move a component to another place in a shared memory if it knows which constants in the code and the data are addresses. A finished module doesn't say that, but `wasm-ld` keeps the information when it is called with `--emit-relocs`. meld reads these relocations and adds the component's base address to every address constant, in the code as well as in pointers within the data segments. Pointers computed at run time start from these constants, so they end up in the right place too. Nothing is translated at run time: The fused module accesses memory exactly like each component did before, only at a different offset. Tables are not merged, each component keeps its own (here a single entry each, which is never called).
+
+The price is isolation. The module as a whole is still sandboxed, but within it any component can read and write the memory of the others, e.g. through a wrong index. Every component also has to be built with relocations, and in this mode they share one shadow stack, which I have to size by hand. meld's own design notes treat one memory per component (`--memory multi`) as the isolating mode and the shared memory as a secondary mode for small devices ([ADR-4](https://github.com/pulseengine/meld/blob/main/safety/adr/ADR-4-inter-component-isolation-model.md), [ADR-6](https://github.com/pulseengine/meld/blob/main/safety/adr/ADR-6-shared-memory-address-relocation.md)). I measured both, see below.
 
 ## Linking it into Embassy
 
-synth's relocatable code expects three registers to be set by the caller: R11 holds the base of linear memory, R10 its size and R9 the table of globals. The rest is regular AAPCS, so a Rust firmware can call the exports directly, after setting up these registers. Rust can't reserve R10 and R11 for the whole program, so every call goes through a small trampoline which saves the caller's values and restores them afterwards:
+synth's relocatable code expects three registers to be set by the caller: R11 holds the base of linear memory, R10 its size and R9 the table of globals. The rest is regular AAPCS, so a Rust firmware can call the exports directly, after setting up these registers.
+
+Every load and store is checked against R10 before it touches memory. This is a one-byte load at a constant offset from `r1`, as synth emits it with `--safety-bounds software`:
+
+```text
+movw   r12, #0x6a11       @ offset + size of the access
+sub.w  r12, r10, r12      @ highest address the access may start at
+cmp    r10, r12
+bhs    1f
+udf    #0                 @ trap: the memory is smaller than the access
+1: cmp r1, r12
+bls    2f
+udf    #0                 @ trap: out of bounds
+2: movw r12, #0x6a10
+add.w  r12, r1, r12
+ldrb.w r2, [r11, r12]
+```
+
+The checks cost about 2% here. With `--safety-bounds mpu` synth leaves them out and the firmware has to program the MPU instead. synth also compiles modules with several memories: Memory 0 is at R11, every further memory at an address fixed by the linker, with its own size for the checks. Rust can't reserve R10 and R11 for the whole program, so every call goes through a small trampoline which saves the caller's values and restores them afterwards:
 
 ```text
 synth_call:
@@ -87,33 +111,54 @@ This is sound here because the fused module has no imports, so it never calls ba
 
 ## Is it correct, and is it fast?
 
-The firmware also contains two references: The same Rust code compiled natively, and the same fused core module interpreted by [wasmi](https://github.com/wasmi-labs/wasmi) 2.0.5. Every input goes to all three engines, their results are compared on every call, and each call is timed with the Cortex-M cycle counter. At boot a benchmark of 1,000 recorded temperature readings runs through all three. No mismatch so far.
+The firmware also contains references:
+
+- the same Rust code compiled natively;
+- the same fused module, translated to C by [wasm2c](https://github.com/WebAssembly/wabt/tree/main/wasm2c) (wabt 1.0.36) and compiled by clang 22, with explicit bounds checks (no guard pages on a microcontroller);
+- the same fused module with one memory per component (`meld --memory multi`), also compiled by synth;
+- the fused module, interpreted by [wasmi](https://github.com/wasmi-labs/wasmi) 2.0.5;
+- the composed component itself, unfused, in Wasmtime's no_std runtime with the Pulley interpreter. A small host tool precompiles it to `pulley32` bytecode, and the firmware uses it in place from flash.
+
+Every input goes to all engines, their results are compared on every call, and each call is timed with the Cortex-M cycle counter. At boot a benchmark of 1,000 recorded temperature readings runs through all of them. No mismatch so far.
 
 On the host a second test feeds 30,000 random operations over several simulated nights to the composed component in Wasmtime 51, the fused module in wasmi and the native code, and checks that every alert type actually fires. This test was worth writing: It found that meld 0.76 doesn't relocate the components' stack pointers when it merges them into one memory without `--share-stack`. Whether that corrupts anything depends on the order of the components in the composition. Two out of three orders computed wrong results, on the host and on the board. With `--share-stack` meld places the stack explicitly, and all orders agree with Wasmtime.
 
-Average cycles per temperature reading at 168 MHz:
+Average cycles per temperature reading at 168 MHz, all from one build:
 
-| | native Rust | synth AoT | wasmi |
+| | runs | cycles | x native |
 |---|---|---|---|
-| four components, fused by meld | 14,699 | 44,716 (3.0x) | 178,040 (12.1x) |
-| the same, with temp placed after door and alert | 14,699 | 50,312 (3.4x) | 178,040 (12.1x) |
-| the same code as one core module | 14,650 | 42,976 (2.9x) | 175,307 (12.0x) |
+| native Rust | the Rust code | 14,787 | 1 |
+| wasm2c + clang `-Os` | the fused module | 31,501 | 2.1 |
+| synth AoT | the fused module, one memory | 51,341 | 3.5 |
+| synth AoT | the fused module, one memory per component | 58,338 | 3.9 |
+| wasmi | the fused module | 169,476 | 11.5 |
+| Wasmtime with Pulley | the composed component | 677,663 | 45.8 |
+
+These numbers move by up to 10% from build to build, even for identical wasm, because the code placement in flash interacts with the F4's flash accelerator (in another build synth's code took 43,967 cycles). Within one build the ratios are stable.
+
+**Isolation costs about 14% here.** With one memory per component every component keeps its own stack, so the four memories need 30,240 bytes instead of 27,232, and synth loads the addresses of the memories other than memory 0 from a constant pool. The code grows from 19.4 to 22.3 KB. meld's `--memory-page-size 1` currently only applies to the merged memory, so I shrank each memory to its used size with a small script (sound here, because the components never grow their memory).
+
+wasm2c with clang is about 1.6 times faster than synth on the same module, its code is larger (27.8 KB at `-Os`). clang keeps values in registers and optimises the checks together with the surrounding code (each is a compare and a branch against the memory size), while synth's `--relocatable` path uses a straightforward instruction selector, which keeps many values on the stack and computes every check from scratch. wasm2c also counts the call depth in every function, which synth doesn't. For a fused core module wasm2c is a good option. What synth adds is the embedding: Code that addresses memory and globals relative to registers, an object to link without any runtime, the multi-memory and MPU support, and the work towards components with async interfaces described below.
+
+Wasmtime has a disadvantage here: The composed component has four memories of one 64 KiB page each, which don't fit into the 192 KiB of internal SRAM, so Wasmtime's heap is in the external SDRAM. With wasmi moved to SDRAM as well, wasmi takes 262,764 cycles, so Pulley is about 2.3 times slower than wasmi on this workload. Pulley also runs the unfused component, including the canonical ABI calls between the components.
 
 And the cost in memory:
 
 | | flash | RAM |
 |---|---|---|
-| whole firmware without wasmi (Embassy, LCD, defmt, native reference, AoT components) | 84.5 KB | |
-| of which the AoT components | 19.9 KB code + 13 KB data segments | 27.2 KB linear memory |
-| wasmi, in addition | about 600 KB | 95 KB heap |
+| firmware without interpreters (Embassy, LCD, defmt, native reference, AoT components) | 84.8 KB | |
+| of which the AoT components | 19.4 KB code + 13 KB data segments | 27.2 KB linear memory |
+| wasm2c + clang `-Os`, same module | 27.8 KB code | 27.2 KB linear memory |
+| wasmi, in addition | 600 KB | 95 KB heap |
+| Wasmtime with Pulley, in addition | 418 KB runtime + 48.6 KB precompiled component | 325 KB heap |
 
-The 600 KB for wasmi are for version 2.0.5 with the features `stable`, `validate` and `auto-dispatch`, built with `opt-level = "s"`. I didn't try to slim it down, so take this number with a grain of salt.
+wasmi is version 2.0.5 with the features `stable`, `validate` and `auto-dispatch`. Wasmtime is a current development build (53.0.0-dev) with only `runtime`, `component-model` and `pulley`, configured for no virtual memory and no signals, and with Pulley's SIMD opcodes compiled out as the [minimal build guide](https://docs.wasmtime.dev/examples-minimal.html) suggests. With `opt-level = "z"` its runtime shrinks to 359 KB. Both are built with `opt-level = "s"` otherwise, and I didn't try harder to slim them down, so take these numbers with a grain of salt. Start-up is in Wasmtime's favour: It only deserializes and instantiates the precompiled component (11 ms), while wasmi compiles the module at boot (56 ms).
 
-The AoT code runs at about a third of native speed. synth's `--relocatable` path currently uses a straightforward instruction selector, which keeps many values on the stack. The bounds checks cost only about 2%. Splitting the code into components costs only 4% for the AoT build, as long as the temperature component comes first in the composition. If meld places it after the other components, the AoT code gets about 13% slower, while wasmi doesn't care. In the disassembly of the slow variant many address constants of the temperature component no longer fit into an instruction. I haven't checked whether this explains the whole difference. The photo above was taken with the slow variant. Some of the details are already reported upstream ([synth#1828](https://github.com/pulseengine/synth/issues/1828): `memory.copy` and `memory.fill` are lowered to byte loops), so there is room for improvement without changing anything on the firmware side.
+Splitting the code into components costs little: The fused components and the same code as one core module are within the build-to-build variation. One layout was consistently slower, with the temperature component placed after the others. In its disassembly many address constants of that component no longer fit into an instruction. Some of the details are already reported upstream ([synth#1828](https://github.com/pulseengine/synth/issues/1828): `memory.copy` and `memory.fill` are lowered to byte loops), so there is room for improvement without changing anything on the firmware side.
 
 ## What is still open
 
-**Isolation between components.** All four components share one linear memory. The module as a whole is sandboxed, but a misbehaving component could overwrite the state of its neighbours. meld can also keep one memory per component (`--memory multi`). Compiling multi-memory modules for microcontrollers and protecting each memory with the MPU is the next step.
+**Isolation between components.** One memory per component works and costs about 14% (above). Protecting each memory with the MPU, so that the checks can go, is the next step.
 
 **Stack sizes.** The shared shadow stack is sized by hand: 12 KiB for the temperature component, because wohl's monitor state is constructed on the stack, plus 1 KiB for the hub which calls it. meld warns about this, as it can't prove the bound itself.
 
@@ -121,13 +166,13 @@ The AoT code runs at about a third of native speed. synth's `--relocatable` path
 
 **Zero data.** meld needs relocation information to move the components within the shared memory (`--emit-relocs`). With it, `wasm-ld` writes the zero-initialized `.bss` as explicit data segments. Most of the 13 KB of data segments are zeros, which costs flash and, in wasmi, heap.
 
-**Workarounds.** synth 0.91 can't yet pass 64-bit values in register pairs to internal calls ([synth#929](https://github.com/pulseengine/synth/issues/929)), so the components are built with aggressive inlining. synth's worst-case execution time analysis supports the Cortex-M4 but not yet the M4F ([synth#1829](https://github.com/pulseengine/synth/issues/1829)), although both execute the same integer code.
+**synth version.** synth 0.91 can't pass 64-bit values in register pairs to internal calls ([synth#929](https://github.com/pulseengine/synth/issues/929)), which wohl's timestamps need, so I use synth from its main branch until 0.92 is released. synth's worst-case execution time analysis supports the Cortex-M4 but not yet the M4F ([synth#1829](https://github.com/pulseengine/synth/issues/1829)), although both execute the same integer code.
 
-**Asynchronous components.** wohl's own components use WASI 0.3 style asynchronous interfaces with lists and records. Bringing these through meld and synth needs the async canonical built-ins on the device. This is where I would like to go next.
+**Asynchronous components.** wohl's own components use WASI 0.3 style asynchronous exports with lists and records. With two changes outside the components' code (the WIT functions marked `async`, a `no_std` stand-in for `Mutex`, [wohl#140](https://github.com/pulseengine/wohl/issues/140)) they already run on the board: meld fuses them with one memory each, synth compiles them, and the firmware provides the async built-ins (`task.return`, `context.get/set`). This is enough because wohl's functions never actually wait. It takes about 100,000 cycles per reading with the memories in SDRAM, and agrees with the native code on every call. Components that really wait need a scheduler on the device, and meld and synth still have open points ([meld#756](https://github.com/pulseengine/meld/issues/756), [meld#757](https://github.com/pulseengine/meld/issues/757), [synth#1830](https://github.com/pulseengine/synth/issues/1830)). This is where I would like to go next.
 
 ## Try it
 
-You need an STM32F429I-DISC1 (or a similar Cortex-M4F board, with some porting), a nightly Rust toolchain and probe-rs:
+You need an STM32F429I-DISC1 (or a similar Cortex-M4F board, with some porting), a nightly Rust toolchain and probe-rs. For the Wasmtime comparison a Wasmtime checkout next to the repository is needed, otherwise build the firmware with `--no-default-features --features wasmi`:
 
 ```bash
 git clone https://github.com/cpetig/wasm-embedded && cd wasm-embedded
@@ -136,6 +181,6 @@ scripts/pipeline.sh         # components -> wac -> meld -> synth
 cd firmware && cargo run --release
 ```
 
-Toolchain used for this post: meld 0.76.0, synth 0.91.0, wac-cli 0.12.0, wit-bindgen 0.63, wasm-tools 1.263.0, wasmi 2.0.5, Embassy (git), Rust nightly 1.102 (2026-11-25).
+Toolchain used for this post: meld 0.76.0, synth main (`c840aef4`, after 0.91.0), wac-cli 0.12.0, wabt 1.0.36 and clang 22 for wasm2c, wit-bindgen 0.63, wasm-tools 1.263.0, wasmi 2.0.5, Wasmtime 53.0.0-dev (`a634bd2ce0`), Embassy (git), Rust nightly 1.102 (2026-11-25).
 
-Thanks to the PulseEngine project for meld, synth and the verified wohl engines, and to the Embassy and wasmi maintainers! For me the nice surprise was how little glue the firmware needs: The components stay ordinary components, built with the usual tools, and the microcontroller only sees a C-like library.
+Thanks to the PulseEngine project for meld, synth and the verified wohl engines, and to the Embassy, wasmi and Wasmtime maintainers! For me the nice surprise was how little glue the firmware needs: The components stay ordinary components, built with the usual tools, and the microcontroller only sees a C-like library.
